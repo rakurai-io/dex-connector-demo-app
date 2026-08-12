@@ -22,6 +22,7 @@ RUN apt-get install pkg-config -y
 RUN apt-get install curl -y
 RUN apt-get install libsodium-dev -y
 RUN apt-get install libpq-dev -y
+RUN apt-get install libudev-dev -y
 
 
 WORKDIR /dex-connector-demo-app

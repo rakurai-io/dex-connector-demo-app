@@ -9,6 +9,12 @@
             "id": "orca_clmm",
             "pool_ids": ["Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE", "4HppGTweoGQ8ZZ6UcCgwJKfi5mJD9Dqwy6htCpnbfBLW"
             ]
+        },
+        {
+            "id": "phoenix",
+            "symbols": [
+                "SOL"
+            ]
         }
     ],
     "cluster_mode": false,
