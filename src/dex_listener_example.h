@@ -5,6 +5,7 @@
 #include "dex_listener.h"
 #include "order_entry_common.h"
 
+#include <map>
 #include <memory>
 
 class dex_callbacks : public rakurai::dex_connector::dex_listener
@@ -19,14 +20,20 @@ class dex_callbacks : public rakurai::dex_connector::dex_listener
    void on_ata_verification_status(const std::array<uint8_t, 32> &token_id, const std::string &ata_address,
                                    rakurai::dex_connector::ata_status status) override;
    void on_disconnection(const rakurai::dex_connector::disconnected_session &sess) override;
+   void on_funding_rate_update(const rakurai::dex_connector::order_entry::funding_rate_update &update) override;
    void config();
    void run();
+   void request_stop();
 
  private:
    std::shared_ptr<rakurai::dex_connector::dex_handler>               _dex_handler;
    std::shared_ptr<rakurai::dex_connector::trading_session_interface> _trade_sess_interface;
    rakurai::dex_connector::order_entry::new_order                     _new_ord;
+   std::atomic<bool>                                                  _stop_requested{false};
+   std::map<uint8_t, std::vector<std::array<uint8_t, 32>>>            _preferred_pools;
+   std::map<uint8_t, std::vector<std::string>>                        _preferred_symbols;
    uint                                                               _update_count = 0;
+   bool                                                               order_placed  = false;
 };
 
 #endif

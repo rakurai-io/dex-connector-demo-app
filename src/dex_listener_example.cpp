@@ -215,17 +215,28 @@ void dex_callbacks::config()
          dex_config.dex_name = rakurai::dex_connector::data_types::venue::phoenix;
          dex_config.pool_typ = rakurai::dex_connector::data_types::pool_type::perp;
       }
+      else if (dex.compare("pancakeswap_clmm") == 0)
+      {
+         dex_config.dex_name = rakurai::dex_connector::data_types::venue::pancakeswap_clmm;
+         dex_config.pool_typ = rakurai::dex_connector::data_types::pool_type::clmm;
+      }
+      else if (dex.compare("gmtrade") == 0)
+      {
+         dex_config.dex_name = rakurai::dex_connector::data_types::venue::gmtrade;
+         dex_config.pool_typ = rakurai::dex_connector::data_types::pool_type::perp;
+      }
       else
       {
          SPDLOG_ERROR("Unknown dex name specified. Skipping: {}", dex);
          continue;
       }
 
-      if (dex_config.dex_name == rakurai::dex_connector::data_types::venue::phoenix)
+      if (dex_config.dex_name == rakurai::dex_connector::data_types::venue::phoenix ||
+          dex_config.dex_name == rakurai::dex_connector::data_types::venue::gmtrade)
       {
          if (!config.HasMember("symbols") || !config["symbols"].IsArray() || config["symbols"].GetArray().Empty())
          {
-            SPDLOG_ERROR("Phoenix config requires a non-empty 'symbols' array. Skipping");
+            SPDLOG_ERROR("{} config requires a non-empty 'symbols' array. Skipping", dex);
             continue;
          }
 
@@ -239,6 +250,7 @@ void dex_callbacks::config()
             }
 
             dex_config.interested_symbols.emplace_back(symbol_itr->GetString());
+            _preferred_symbols[static_cast<uint8_t>(dex_config.dex_name)].emplace_back(symbol_itr->GetString());
          }
 
          if (dex_config.interested_symbols.empty())
@@ -264,6 +276,7 @@ void dex_callbacks::config()
             }());
 
             dex_config.interested_pools.emplace_back(pool_id_bytes);
+            _preferred_pools[static_cast<uint8_t>(dex_config.dex_name)].emplace_back(pool_id_bytes);
          }
       }
       dex_config_list.push_back(dex_config);
@@ -279,7 +292,58 @@ void dex_callbacks::config()
 
 void dex_callbacks::run()
 {
-   _dex_handler->run();
+   // Bootstrap defs/subscriptions on a side thread.
+   std::thread([this]() {
+      for (int attempt = 0; attempt < 100 && !_stop_requested.load(); ++attempt)
+      {
+         bool all_connected = true;
+         for (const auto venue : _dex_handler->get_configured_venues())
+         {
+            if (!_dex_handler->is_venue_connected(venue))
+            {
+               all_connected = false;
+               break;
+            }
+         }
+         if (all_connected && !_dex_handler->get_configured_venues().empty())
+         {
+            break;
+         }
+         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+
+      if (_stop_requested.load())
+      {
+         return;
+      }
+
+      for (const auto venue : _dex_handler->get_configured_venues())
+      {
+         if (!_dex_handler->is_venue_connected(venue))
+         {
+            SPDLOG_ERROR("Venue {} not connected; skipping get_pool_definitions", static_cast<int>(venue));
+            continue;
+         }
+
+         SPDLOG_INFO("Requesting pool definitions for venue {}", static_cast<int>(venue));
+         _dex_handler->get_pool_definitions(venue);
+      }
+   }).detach();
+
+   // Detached poll loop + wait for Ctrl+C. Never join worker threads from the signal handler.
+   _dex_handler->run(rakurai::dex_connector::run_mode::detached);
+   while (!_stop_requested.load())
+   {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+   }
+   SPDLOG_INFO("Stop requested — shutting down dex_handler");
+   _dex_handler->stop();
+}
+
+void dex_callbacks::request_stop()
+{
+   // Async-signal-safe: only set a flag. Actual stop()/join happens on the main thread in run().
+   _stop_requested.store(true);
 }
 
 void dex_callbacks::on_pool_definition(rakurai::dex_connector::data_types::venue                          venue,
@@ -299,8 +363,94 @@ void dex_callbacks::on_pool_definition(rakurai::dex_connector::data_types::venue
             }
             return oss.str();
          }(),
-         static_cast<int>(sec->venue), sec->fee_rate_bps, sec->min_tick, sec->min_trade_amount, sec->token_a.name,
-         sec->token_b.name);
+         static_cast<int>(sec->venue), sec->fee_rate_bps, sec->min_tick, sec->min_trade_amount, sec->token_a.name.name,
+         sec->token_b.name.name);
+   }
+
+   if (!_dex_handler)
+   {
+      return;
+   }
+
+   if (venue == rakurai::dex_connector::data_types::venue::phoenix)
+   {
+      auto sym_it = _preferred_symbols.find(static_cast<uint8_t>(venue));
+      if (sym_it != _preferred_symbols.end())
+      {
+         for (const auto &symbol : sym_it->second)
+         {
+            SPDLOG_INFO("Subscribing Phoenix market by symbol: {}", symbol);
+            _dex_handler->add_pool(venue, symbol);
+         }
+      }
+   }
+   else if (venue == rakurai::dex_connector::data_types::venue::gmtrade)
+   {
+      auto sym_it = _preferred_symbols.find(static_cast<uint8_t>(venue));
+      if (sym_it != _preferred_symbols.end())
+      {
+         for (const auto *sec : securities)
+         {
+            if (!sec)
+            {
+               continue;
+            }
+            // Interest is by token name (token_a / token_b).
+            const bool match = std::any_of(sym_it->second.begin(), sym_it->second.end(), [&](const std::string &want) {
+               return want == sec->token_a.name.name || want == sec->token_b.name.name;
+            });
+            if (!match)
+            {
+               continue;
+            }
+            SPDLOG_INFO("Subscribing Gmtrade market by token name | token_a: {} token_b: {} pool: {}",
+                        sec->token_a.name.name, sec->token_b.name.name,
+                        rakurai::dex_connector::bytes_to_base58(sec->pool_id));
+            _dex_handler->add_pool(venue, sec->pool_id);
+         }
+      }
+   }
+   else
+   {
+      auto pref_it = _preferred_pools.find(static_cast<uint8_t>(venue));
+      if (pref_it != _preferred_pools.end() && !pref_it->second.empty())
+      {
+         for (const auto &pool_id : pref_it->second)
+         {
+            bool found = false;
+            for (const auto *sec : securities)
+            {
+               if (sec && sec->pool_id == pool_id)
+               {
+                  found = true;
+                  break;
+               }
+            }
+            if (found)
+            {
+               _dex_handler->add_pool(venue, pool_id);
+            }
+            else
+            {
+               // Still try add_pool — will warn/reject if not in cache from this batch
+               _dex_handler->add_pool(venue, pool_id);
+            }
+         }
+      }
+      else
+      {
+         constexpr size_t kMaxAutoSub = 5;
+         size_t           added       = 0;
+         for (const auto *sec : securities)
+         {
+            if (!sec || added >= kMaxAutoSub)
+            {
+               break;
+            }
+            _dex_handler->add_pool(venue, sec->pool_id);
+            ++added;
+         }
+      }
    }
 }
 
@@ -309,7 +459,7 @@ void dex_callbacks::on_book(rakurai::dex_connector::data_types::venue venu, cons
                             const std::vector<rakurai::dex_connector::data_types::book_level> &asks)
 {
    ++_update_count;
-   SPDLOG_INFO("Book update no {} for Pool ID: {}", (_update_count), [&]() {
+   SPDLOG_INFO("Book update no {} | Venue: {} | Pool: {}", (_update_count), static_cast<int>(venu), [&]() {
       std::ostringstream oss;
       for (unsigned char each_byte : pool_id)
       {
@@ -337,17 +487,49 @@ void dex_callbacks::on_book(rakurai::dex_connector::data_types::venue venu, cons
       ++count;
    }
 
-   if (_update_count % 5 == 0)  // Send an order every 5th book update
+   if (_update_count % 100 == 0 && order_placed == false)  // Send an order every 5th book update
    {
-      SPDLOG_INFO("Placing new order");
-      _new_ord.order_def.pool_id    = pool_id;
-      _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::sell;
-      _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::orca_clmm;
-      _new_ord.qty                  = 1000;  // 1000 lamports
-      _new_ord.priority_fee         = 1000;  // 1000 lamports
+      order_placed = true;
+      // place_limit: pool_id, side, dex, price_usd, qty
+      // _new_ord.order_def.pool_id    = pool_id;
+      // _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;
+      // _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
+      // _new_ord.priority_fee         = 1000;
 
-      // _trade_sess_interface->launch_new_order(_new_ord);  // Uncomment this line to place actual order
-      SPDLOG_INFO("Launched new order");
+      // rakurai::dex_connector::order_entry::phoenix_order_fields phoenix{};
+      // phoenix.action    = rakurai::dex_connector::order_entry::phoenix_action::place_limit;
+      // phoenix.price_usd = 116.1;
+      // phoenix.qty       = 0.01;
+
+      // _new_ord.phoenix = phoenix;
+      // SPDLOG_INFO("Launching Phoenix place_limit");
+      // _trade_sess_interface->launch_new_order(_new_ord);
+      // SPDLOG_INFO("Phoenix client_id after launch: {}", _new_ord.phoenix->client_id);
+
+      // place_market: pool_id, side, dex, qty (no price)
+      // _new_ord.order_def.pool_id    = pool_id;
+      // _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;
+      // _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
+      // _new_ord.priority_fee         = 1000;
+
+      // rakurai::dex_connector::order_entry::phoenix_order_fields phoenix{};
+      // phoenix.action = rakurai::dex_connector::order_entry::phoenix_action::place_market;
+      // phoenix.qty    = 0.01;
+
+      // _new_ord.phoenix = phoenix;
+      // SPDLOG_INFO("Launching Phoenix place_market");
+      // _trade_sess_interface->launch_new_order(_new_ord);
+      // SPDLOG_INFO("Phoenix client_id after launch: {}", _new_ord.phoenix->client_id);
+
+      // SPDLOG_INFO("Placing new order");
+      // _new_ord.order_def.pool_id    = pool_id;
+      // _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::sell;
+      // _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::orca_clmm;
+      // _new_ord.qty                  = 1000;  // 1000 lamports
+      // _new_ord.priority_fee         = 1000;  // 1000 lamports
+
+      // // _trade_sess_interface->launch_new_order(_new_ord);  // Uncomment this line to place actual order
+      // SPDLOG_INFO("Launched new order");
    }
 
    /* Phoenix Order examples
@@ -410,63 +592,14 @@ void dex_callbacks::on_book(rakurai::dex_connector::data_types::venue venu, cons
 
 void dex_callbacks::on_order_update(rakurai::dex_connector::order_entry::order_state order_state)
 {
-   if (order_state.phoenix.has_value())
+   if (order_state.perps_update.has_value())
    {
-      const auto &phoenix = *order_state.phoenix;
-      SPDLOG_INFO(
-         "On Phoenix order update | Venue: {}, Slot: {}, Kind: {}, pda_index: {}, Events: {}, Positions: {}, "
-         "OpenOrders: {}",
-         static_cast<int>(order_state.dex), phoenix.slot, static_cast<int>(phoenix.kind), phoenix.pda_index,
-         phoenix.order_events.size(), phoenix.positions.size(), phoenix.open_orders.size());
-
-      for (size_t i = 0; i < phoenix.order_events.size(); ++i)
+      const auto &batch = *order_state.perps_update;
+      SPDLOG_INFO("On perps order/position updates | Venue: {}, pda_index: {}, slot: {}, count: {}",
+                  static_cast<int>(batch.update_venue), batch.pda_index, batch.slot, batch.updates.size());
+      for (const auto &upd : batch.updates)
       {
-         const auto &event = phoenix.order_events[i];
-         SPDLOG_INFO(
-            "  OrderEvent[{}] | status: {}, market: {}, order_type: {}, size: {} (qty={}), filled: {} (qty={}), "
-            "price: {} (usd={})",
-            i, event.status, event.market, event.order_type, event.size, event.size_qty, event.filled_size,
-            event.filled_size_qty, event.price, event.price_usd);
-      }
-
-      for (size_t i = 0; i < phoenix.positions.size(); ++i)
-      {
-         const auto &pos = phoenix.positions[i];
-         SPDLOG_INFO(
-            "  Position[{}] | symbol: {}, seq: {}, base_lots: {} (qty={}), entry_ticks: {}, entry_usd: {} (price={}), "
-            "virtual_quote_lots: {}, unsettled_funding: {}, accumulated_funding: {}, tp_triggers: {}, "
-            "sl_triggers: {}",
-            i, pos.symbol, pos.position_sequence_number, pos.base_position_lots, pos.base_position_qty,
-            pos.entry_price_ticks, pos.entry_price_usd, pos.entry_price, pos.virtual_quote_position_lots,
-            pos.unsettled_funding_quote_lots, pos.accumulated_funding_quote_lots, pos.take_profit_triggers.size(),
-            pos.stop_loss_triggers.size());
-
-         for (size_t j = 0; j < pos.take_profit_triggers.size(); ++j)
-         {
-            const auto &trig = pos.take_profit_triggers[j];
-            SPDLOG_INFO("    TPTrigger[{}] | id: {}, trigger_ticks: {}, exec_ticks: {}, side: {}, kind: {}, status: {}", j,
-                        trig.trigger_id, trig.trigger_price_ticks, trig.execution_price_ticks, trig.side, trig.kind,
-                        trig.status);
-         }
-         for (size_t j = 0; j < pos.stop_loss_triggers.size(); ++j)
-         {
-            const auto &trig = pos.stop_loss_triggers[j];
-            SPDLOG_INFO("    SLTrigger[{}] | id: {}, trigger_ticks: {}, exec_ticks: {}, side: {}, kind: {}, status: {}", j,
-                        trig.trigger_id, trig.trigger_price_ticks, trig.execution_price_ticks, trig.side, trig.kind,
-                        trig.status);
-         }
-      }
-
-      for (size_t i = 0; i < phoenix.open_orders.size(); ++i)
-      {
-         const auto &oo = phoenix.open_orders[i];
-         SPDLOG_INFO(
-            "  OpenOrder[{}] | client_id: {}, symbol: {}, seq: {}, side: {}, order_type: {}, price_ticks: {}, "
-            "price_usd: {} (price={}), size_remaining_lots: {} (qty={}), initial_size_lots: {} (qty={}), "
-            "reduce_only: {}, is_stop_loss: {}, status: {}",
-            i, oo.client_id, oo.symbol, oo.order_sequence_number, oo.side, oo.order_type, oo.price_ticks, oo.price_usd,
-            oo.price, oo.size_remaining_lots, oo.size_remaining, oo.initial_size_lots, oo.initial_size, oo.reduce_only,
-            oo.is_stop_loss, oo.status);
+         SPDLOG_INFO("  perps update kind: {}", static_cast<int>(upd.kind));
       }
       return;
    }
@@ -494,4 +627,18 @@ void dex_callbacks::on_ata_verification_status(const std::array<uint8_t, 32> &to
 void dex_callbacks::on_disconnection(const rakurai::dex_connector::disconnected_session &sess)
 {
    SPDLOG_INFO("On disconnection | Type: {}", static_cast<int>(sess.sess_type));
+}
+
+void dex_callbacks::on_funding_rate_update(const rakurai::dex_connector::order_entry::funding_rate_update &update)
+{
+   if (update.update_venue == rakurai::dex_connector::data_types::venue::phoenix)
+   {
+      SPDLOG_INFO("Funding rate update | Phoenix symbol: {}, Rate %: {}", update.symbol.name,
+                  update.funding_rate_in_percentage);
+   }
+   else
+   {
+      SPDLOG_INFO("Funding rate update | Gmtrade symbol: {}, long %: {}, short %: {}", update.symbol.name,
+                  update.long_funding_rate_in_percentage, update.short_funding_rate_in_percentage);
+   }
 }
