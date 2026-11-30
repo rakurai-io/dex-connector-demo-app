@@ -490,104 +490,30 @@ void dex_callbacks::on_book(rakurai::dex_connector::data_types::venue venu, cons
    if (_update_count % 100 == 0 && order_placed == false)  // Send an order every 5th book update
    {
       order_placed = true;
-      // place_limit: pool_id, side, dex, price_usd, qty
+      // place_limit: phoenix
       // _new_ord.order_def.pool_id    = pool_id;
       // _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;
       // _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
+      // _new_ord.type                 = rakurai::dex_connector::order_entry::order_type::limit;
+      // _new_ord.price_usd            = 116.1;
+      // _new_ord.qty                  = 0.01;
       // _new_ord.priority_fee         = 1000;
-
-      // rakurai::dex_connector::order_entry::phoenix_order_fields phoenix{};
-      // phoenix.action    = rakurai::dex_connector::order_entry::phoenix_action::place_limit;
-      // phoenix.price_usd = 116.1;
-      // phoenix.qty       = 0.01;
-
-      // _new_ord.phoenix = phoenix;
       // SPDLOG_INFO("Launching Phoenix place_limit");
       // _trade_sess_interface->launch_new_order(_new_ord);
-      // SPDLOG_INFO("Phoenix client_id after launch: {}", _new_ord.phoenix->client_id);
 
-      // place_market: pool_id, side, dex, qty (no price)
-      // _new_ord.order_def.pool_id    = pool_id;
-      // _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;
-      // _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
-      // _new_ord.priority_fee         = 1000;
-
-      // rakurai::dex_connector::order_entry::phoenix_order_fields phoenix{};
-      // phoenix.action = rakurai::dex_connector::order_entry::phoenix_action::place_market;
-      // phoenix.qty    = 0.01;
-
-      // _new_ord.phoenix = phoenix;
-      // SPDLOG_INFO("Launching Phoenix place_market");
+      // place_limit: gmtrade
+      // _new_ord.order_def.pool_id          = pool_id;
+      // _new_ord.order_def.order_side       = side;
+      // _new_ord.order_def.dex              = rakurai::dex_connector::data_types::venue::gmtrade;
+      // _new_ord.type                       = rakurai::dex_connector::order_entry::order_type::limit;
+      // _new_ord.price_usd                  = 116.1;
+      // _new_ord.priority_fee               = 1000;
+      // _new_ord.gmtrade                    = rakurai::dex_connector::order_entry::gmtrade_order_fields{};
+      // _new_ord.gmtrade->size_usd          = 11;
+      // _new_ord.gmtrade->collateral_amount = 11000000;
+      // SPDLOG_INFO("Launching GmTrade place_limit");
       // _trade_sess_interface->launch_new_order(_new_ord);
-      // SPDLOG_INFO("Phoenix client_id after launch: {}", _new_ord.phoenix->client_id);
-
-      // SPDLOG_INFO("Placing new order");
-      // _new_ord.order_def.pool_id    = pool_id;
-      // _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::sell;
-      // _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::orca_clmm;
-      // _new_ord.qty                  = 1000;  // 1000 lamports
-      // _new_ord.priority_fee         = 1000;  // 1000 lamports
-
-      // // _trade_sess_interface->launch_new_order(_new_ord);  // Uncomment this line to place actual order
-      // SPDLOG_INFO("Launched new order");
    }
-
-   /* Phoenix Order examples
-   // place_limit: pool_id, side, dex, price_usd, qty
-   _new_ord.order_def.pool_id    = pool_id;
-   _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;
-   _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
-   _new_ord.priority_fee         = 1000;
-
-   rakurai::dex_connector::order_entry::phoenix_order_fields phoenix{};
-   phoenix.action    = rakurai::dex_connector::order_entry::phoenix_action::place_limit;
-   phoenix.price_usd = 74.15;
-   phoenix.qty       = 0.01;
-
-   _new_ord.phoenix = phoenix;
-   SPDLOG_INFO("Launching Phoenix place_limit");
-   _trade_sess_interface->launch_new_order(_new_ord);
-   SPDLOG_INFO("Phoenix client_id after launch: {}", _new_ord.phoenix->client_id);
-
-   // place_market: pool_id, side, dex, qty (no price)
-   _new_ord.order_def.pool_id    = pool_id;
-   _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::sell;
-   _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
-   _new_ord.priority_fee         = 1000;
-
-   rakurai::dex_connector::order_entry::phoenix_order_fields phoenix{};
-   phoenix.action = rakurai::dex_connector::order_entry::phoenix_action::place_market;
-   phoenix.qty    = 0.02;
-
-   _new_ord.phoenix = phoenix;
-   SPDLOG_INFO("Launching Phoenix place_market");
-   _trade_sess_interface->launch_new_order(_new_ord);
-   SPDLOG_INFO("Phoenix client_id after launch: {}", _new_ord.phoenix->client_id);
-
-   // cancel_by_id: dex + client_id (pool/side/price/seq from connector registry)
-   _new_ord.order_def.dex       = rakurai::dex_connector::data_types::venue::phoenix;
-   _new_ord.priority_fee        = 1000;
-
-   rakurai::dex_connector::order_entry::phoenix_order_fields phoenix{};
-   phoenix.action    = rakurai::dex_connector::order_entry::phoenix_action::cancel_by_id;
-   phoenix.client_id = 1;  // from place launch / on_order_update (seq must be assigned)
-
-   _new_ord.phoenix = phoenix;
-   SPDLOG_INFO("Launching Phoenix cancel_by_id | client_id: {}", phoenix.client_id);
-   _trade_sess_interface->launch_new_order(_new_ord);
-
-   // cancel_all_by_market: pool_id + dex (no side / qty / price / client_id)
-   _new_ord.order_def.pool_id   = pool_id;
-   _new_ord.order_def.dex       = rakurai::dex_connector::data_types::venue::phoenix;
-   _new_ord.priority_fee        = 1000;
-
-   rakurai::dex_connector::order_entry::phoenix_order_fields phoenix{};
-   phoenix.action = rakurai::dex_connector::order_entry::phoenix_action::cancel_all_by_market;
-
-   _new_ord.phoenix = phoenix;
-   SPDLOG_INFO("Launching Phoenix cancel_all_by_market");
-   _trade_sess_interface->launch_new_order(_new_ord);
-    */
 }
 
 void dex_callbacks::on_order_update(rakurai::dex_connector::order_entry::order_state order_state)
