@@ -4,7 +4,9 @@
 #include "order_entry_common.h"
 #include "spdlog/spdlog.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -14,7 +16,78 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <variant>
 #include <vector>
+
+namespace {
+
+const char *side_name(rakurai::dex_connector::order_entry::side side)
+{
+   using S = rakurai::dex_connector::order_entry::side;
+   switch (side)
+   {
+   case S::buy:
+      return "buy";
+   case S::sell:
+      return "sell";
+   case S::none:
+      return "none";
+   default:
+      return "unknown";
+   }
+}
+
+const char *order_type_name(rakurai::dex_connector::order_entry::order_type_t order_type)
+{
+   using T = rakurai::dex_connector::order_entry::order_type_t;
+   switch (order_type)
+   {
+   case T::market:
+      return "market";
+   case T::limit:
+      return "limit";
+   default:
+      return "unknown";
+   }
+}
+
+const char *txn_status_name(rakurai::dex_connector::data_types::txn_status_t status)
+{
+   using T = rakurai::dex_connector::data_types::txn_status_t;
+   switch (status)
+   {
+   case T::accepted:
+      return "accepted";
+   case T::confirmed:
+      return "confirmed";
+   case T::failed:
+      return "failed";
+   case T::pending:
+      return "pending";
+   default:
+      return "unknown";
+   }
+}
+
+// fmt/spdlog cannot print unsigned __int128 directly.
+std::string u128_to_string(rakurai::dex_connector::uint128_t value)
+{
+   if (value == 0)
+   {
+      return "0";
+   }
+   std::string result;
+   while (value > 0)
+   {
+      result.push_back(static_cast<char>('0' + static_cast<unsigned>(value % 10)));
+      value /= 10;
+   }
+   std::reverse(result.begin(), result.end());
+   return result;
+}
+
+}  // namespace
 
 void dex_callbacks::config()
 {
@@ -163,6 +236,16 @@ void dex_callbacks::config()
    if (config.HasMember("tip_transfer_account") == true)
    {
       session_config.tip_transfer_account = config["tip_transfer_account"].GetString();
+   }
+
+   if (config.HasMember("rpc_endpoint") && config["rpc_endpoint"].IsString())
+   {
+      session_config.rpc_endpoint = config["rpc_endpoint"].GetString();
+      SPDLOG_INFO("RPC endpoint: {}", session_config.rpc_endpoint);
+   }
+   else
+   {
+      SPDLOG_INFO("No rpc_endpoint in config; using default: {}", session_config.rpc_endpoint);
    }
 
    auto dex_configuration = config["dex"].GetArray();
@@ -487,51 +570,210 @@ void dex_callbacks::on_book(rakurai::dex_connector::data_types::venue venu, cons
       ++count;
    }
 
-   if (_update_count % 100 == 0 && order_placed == false)  // Send an order every 5th book update
+   if (_update_count % 100 == 0 && order_placed == false)  // Send a single order on the 100th book update
    {
       order_placed = true;
-      // place_limit: phoenix
-      // _new_ord.order_def.pool_id    = pool_id;
-      // _new_ord.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;
-      // _new_ord.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
-      // _new_ord.type                 = rakurai::dex_connector::order_entry::order_type::limit;
-      // _new_ord.price_usd            = 116.1;
-      // _new_ord.qty                  = 0.01;
-      // _new_ord.priority_fee         = 1000;
-      // SPDLOG_INFO("Launching Phoenix place_limit");
-      // _trade_sess_interface->launch_new_order(_new_ord);
 
-      // place_limit: gmtrade
-      // _new_ord.order_def.pool_id          = pool_id;
-      // _new_ord.order_def.order_side       = side;
-      // _new_ord.order_def.dex              = rakurai::dex_connector::data_types::venue::gmtrade;
-      // _new_ord.type                       = rakurai::dex_connector::order_entry::order_type::limit;
-      // _new_ord.price_usd                  = 116.1;
-      // _new_ord.priority_fee               = 1000;
-      // _new_ord.gmtrade                    = rakurai::dex_connector::order_entry::gmtrade_order_fields{};
-      // _new_ord.gmtrade->size_usd          = 11;
-      // _new_ord.gmtrade->collateral_amount = 11000000;
-      // SPDLOG_INFO("Launching GmTrade place_limit");
-      // _trade_sess_interface->launch_new_order(_new_ord);
+      // =====================================================================================
+      // ORDER ENTRY EXAMPLES: uncomment the one you want to try.
+      //
+      // Client txn id
+      //   Every transaction sent through _trade_sess_interface gets a client txn id. It is
+      //   what uniquely identifies that individual transaction. The connector writes it back
+      //   into the request you passed in (new_order::client_id, or
+      //   edit_order_request::new_client_id for an edit). Every on_order_update() for that
+      //   transaction carries the same value in order_state::client_id. Save it if you want
+      //   to cancel or edit the order later.
+      //
+      // Units
+      //   qty       : swap venues = lamports of the input token; Phoenix = base lots
+      //   price_usd : limit price in USD (Phoenix / Gmtrade limit orders only)
+      //   Gmtrade   : size is set through gmtrade->size_usd (USD notional) and
+      //               gmtrade->collateral_amount (raw collateral token units). qty is unused.
+      //
+      // Account setup
+      //   Phoenix and Gmtrade need a one-time account setup before the first order:
+      //     rakurai::dex_connector::order_entry::setup_account_request setup{};
+      //     setup.dex          = rakurai::dex_connector::data_types::venue::gmtrade;  // or ::phoenix
+      //     setup.priority_fee = 1000;
+      //     // Phoenix only: setup.trader_pda_index, setup.subaccount_index,
+      //     //               setup.has_max_positions, setup.max_positions
+      //     _trade_sess_interface->setup_account(setup);
+      // =====================================================================================
+
+      // -------------------------------------------------------------------------------------
+      // 1) MARKET BUY / SELL on a swap venue (orca, raydium, meteora, pancakeswap)
+      // -------------------------------------------------------------------------------------
+      // rakurai::dex_connector::order_entry::new_order order{};
+      // order.order_def.pool_id    = pool_id;
+      // order.order_def.dex        = venu;
+      // order.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;  // or side::sell
+      // order.type                 = rakurai::dex_connector::order_entry::order_type_t::market;
+      // order.qty                  = 1000;  // lamports
+      // order.priority_fee         = 1000;
+      // order.enable_tip           = true;
+      // order.tip_transfer_amount  = 1000;
+      // _trade_sess_interface->launch_new_order(order);
+      // _last_client_id = order.client_id;  // save the client txn id for cancel / edit
+      // SPDLOG_INFO("Swap market order launched | client txn id: {}", order.client_id);
+
+      // -------------------------------------------------------------------------------------
+      // 2) MARKET BUY / SELL on Phoenix
+      // -------------------------------------------------------------------------------------
+      // rakurai::dex_connector::order_entry::new_order order{};
+      // order.order_def.pool_id    = pool_id;
+      // order.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
+      // order.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;  // or side::sell
+      // order.type                 = rakurai::dex_connector::order_entry::order_type_t::market;
+      // order.qty                  = 1;  // base lots
+      // order.priority_fee         = 1000;
+      // _trade_sess_interface->launch_new_order(order);
+      // _last_client_id = order.client_id;  // save the client txn id for cancel / edit
+      // SPDLOG_INFO("Phoenix market order launched | client txn id: {}", order.client_id);
+
+      // -------------------------------------------------------------------------------------
+      // 3) MARKET BUY / SELL on Gmtrade
+      // -------------------------------------------------------------------------------------
+      // rakurai::dex_connector::order_entry::new_order order{};
+      // order.order_def.pool_id          = pool_id;
+      // order.order_def.dex              = rakurai::dex_connector::data_types::venue::gmtrade;
+      // order.order_def.order_side       = rakurai::dex_connector::order_entry::side::buy;  // or side::sell
+      // order.type                       = rakurai::dex_connector::order_entry::order_type_t::market;
+      // order.priority_fee               = 1000;
+      // order.gmtrade                    = rakurai::dex_connector::order_entry::gmtrade_order_fields{};
+      // order.gmtrade->size_usd          = 11.0;
+      // order.gmtrade->collateral_amount = 1100000;
+      // _trade_sess_interface->launch_new_order(order);
+      // _last_client_id = order.client_id;  // save the client txn id for cancel / edit
+      // SPDLOG_INFO("Gmtrade market order launched | client txn id: {}", order.client_id);
+
+      // -------------------------------------------------------------------------------------
+      // 4) LIMIT BUY / SELL on Phoenix
+      // -------------------------------------------------------------------------------------
+      // rakurai::dex_connector::order_entry::new_order order{};
+      // order.order_def.pool_id    = pool_id;
+      // order.order_def.dex        = rakurai::dex_connector::data_types::venue::phoenix;
+      // order.order_def.order_side = rakurai::dex_connector::order_entry::side::buy;  // or side::sell
+      // order.type                 = rakurai::dex_connector::order_entry::order_type_t::limit;
+      // order.price_usd            = 116.1;  // limit price in USD
+      // order.qty                  = 1;      // base lots
+      // order.priority_fee         = 1000;
+      // _trade_sess_interface->launch_new_order(order);
+      // _last_client_id = order.client_id;  // save the client txn id for cancel / edit
+      // SPDLOG_INFO("Phoenix limit order launched | client txn id: {}", order.client_id);
+
+      // -------------------------------------------------------------------------------------
+      // 5) LIMIT BUY / SELL on Gmtrade
+      // -------------------------------------------------------------------------------------
+      // rakurai::dex_connector::order_entry::new_order order{};
+      // order.order_def.pool_id          = pool_id;
+      // order.order_def.dex              = rakurai::dex_connector::data_types::venue::gmtrade;
+      // order.order_def.order_side       = rakurai::dex_connector::order_entry::side::buy;  // or side::sell
+      // order.type                       = rakurai::dex_connector::order_entry::order_type_t::limit;
+      // order.price_usd                  = 116.1;  // limit price in USD
+      // order.priority_fee               = 1000;
+      // order.gmtrade                    = rakurai::dex_connector::order_entry::gmtrade_order_fields{};
+      // order.gmtrade->size_usd          = 11.0;
+      // order.gmtrade->collateral_amount = 1100000;
+      // _trade_sess_interface->launch_new_order(order);
+      // _last_client_id = order.client_id;  // save the client txn id for cancel / edit
+      // SPDLOG_INFO("Gmtrade limit order launched | client txn id: {}", order.client_id);
+
+      // -------------------------------------------------------------------------------------
+      // 6) CANCEL a resting limit order (Phoenix / Gmtrade)
+      //    client_id is the client txn id of the order to cancel, i.e. order.client_id saved
+      //    from launch_new_order() above (or edit.new_client_id if the order was edited).
+      //    Send it on a later book update, once the limit order is open.
+      // -------------------------------------------------------------------------------------
+      // rakurai::dex_connector::order_entry::cancel_order_request cancel{};
+      // cancel.dex          = rakurai::dex_connector::data_types::venue::phoenix;  // or ::gmtrade
+      // cancel.client_id    = _last_client_id;
+      // cancel.priority_fee = 1000;
+      // _trade_sess_interface->cancel_order(cancel);
+
+      // -------------------------------------------------------------------------------------
+      // 7) EDIT a resting limit order (PHOENIX ONLY)
+      //    An edit is a cancel + replace. The order identified by edit.client_id is cancelled
+      //    and a new limit order is placed with the updated price / qty.
+      //
+      //    NOTE: editing changes the client txn id. The replacement order is a new transaction,
+      //    so it gets a NEW client txn id, which is written to edit.new_client_id. From then on:
+      //      - on_order_update() for the replacement order reports
+      //        order_state.client_id == edit.new_client_id
+      //      - any further cancel / edit of this order must use edit.new_client_id
+      //      - the old client_id refers to the cancelled original order only
+      //
+      //    price_usd == 0 keeps the current price and qty == 0 keeps the current qty.
+      //    Set at least one of them.
+      // -------------------------------------------------------------------------------------
+      // rakurai::dex_connector::order_entry::edit_order_request edit{};
+      // edit.dex          = rakurai::dex_connector::data_types::venue::phoenix;
+      // edit.client_id    = _last_client_id;  // client txn id of the order to edit
+      // edit.price_usd    = 115.5;            // new limit price (0 = keep current)
+      // edit.qty          = 0;                // new qty in base lots (0 = keep current)
+      // edit.priority_fee = 1000;
+      // _trade_sess_interface->edit_order(edit);
+      // _last_client_id = edit.new_client_id;  // track the order by its new client txn id
+      // SPDLOG_INFO("Phoenix edit launched | old client txn id: {}, new client txn id: {}", edit.client_id,
+      //             edit.new_client_id);
    }
 }
 
 void dex_callbacks::on_order_update(rakurai::dex_connector::order_entry::order_state order_state)
 {
-   if (order_state.perps_update.has_value())
+   namespace oe = rakurai::dex_connector::order_entry;
+
+   // order_status is only set for Phoenix / Gmtrade order events (open, fill, cancel) received
+   // from market data. Price and size are raw protocol units. For transaction-only updates
+   // (e.g. swaps, or a txn accepted / confirmed / failed) it is empty.
+   std::string order_status = "none";
+   if (order_state.order_status.has_value())
    {
-      const auto &batch = *order_state.perps_update;
-      SPDLOG_INFO("On perps order/position updates | Venue: {}, pda_index: {}, slot: {}, count: {}",
-                  static_cast<int>(batch.update_venue), batch.pda_index, batch.slot, batch.updates.size());
-      for (const auto &upd : batch.updates)
+      const auto &event = order_state.order_status->event;
+      if (const auto *open = std::get_if<oe::order_open>(&event))
       {
-         SPDLOG_INFO("  perps update kind: {}", static_cast<int>(upd.kind));
+         order_status = fmt::format("order_open [Symbol: {}, Side: {}, Type: {}, Price: {}, Size: {}]", open->symbol.name,
+                                    side_name(open->order_side), order_type_name(open->type), u128_to_string(open->price),
+                                    u128_to_string(open->size));
       }
-      return;
+      else if (const auto *fill = std::get_if<oe::order_fill>(&event))
+      {
+         // filled_size is always 0 for Gmtrade (not available on the wire)
+         order_status = fmt::format("order_fill [Symbol: {}, Side: {}, Type: {}, Price: {}, Size: {}, Filled size: {}]",
+                                    fill->symbol.name, side_name(fill->order_side), order_type_name(fill->type),
+                                    u128_to_string(fill->price), u128_to_string(fill->size), fill->filled_size);
+      }
+      else if (std::holds_alternative<oe::order_cancel>(event))
+      {
+         order_status = "order_cancel";
+      }
    }
 
-   SPDLOG_INFO("On order update callback | Venue: {}, Client ID: {}, Txn ID: {}, Txn status: {}",
-               static_cast<int>(order_state.dex), order_state.client_id, order_state.txn_id, order_state.tx_status);
+   // client_id is the client txn id: it uniquely identifies the transaction that was sent
+   // (see new_order::client_id / edit_order_request::new_client_id).
+   SPDLOG_INFO(
+      "On order update | Venue: {}, Client txn ID: {}, Txn ID: {}, Txn status: {}, Is pass: {}, "
+      "Recv slot: {}, Confirm slot: {}, Recv time ns: {}, Confirm time ns: {}, Order status: {}",
+      static_cast<int>(order_state.dex), order_state.client_id, order_state.txn_id, txn_status_name(order_state.tx_status),
+      order_state.is_pass, order_state.recv_slot, order_state.confirm_slot, u128_to_string(order_state.recv_time_ns),
+      u128_to_string(order_state.confirm_time_ns), order_status);
+}
+
+void dex_callbacks::on_position_update(const rakurai::dex_connector::order_entry::position_update &update)
+{
+   // Position updates for Phoenix / Gmtrade. A close only carries venue, kind and symbol;
+   // an open also carries side, size and price (raw protocol units).
+   if (update.kind == rakurai::dex_connector::order_entry::position_update_kind::open)
+   {
+      SPDLOG_INFO("On position update | Venue: {}, Kind: open, Symbol: {}, Side: {}, Size: {}, Price: {}",
+                  static_cast<int>(update.venue), update.symbol.name, side_name(update.order_side),
+                  u128_to_string(update.size), u128_to_string(update.price));
+   }
+   else
+   {
+      SPDLOG_INFO("On position update | Venue: {}, Kind: close, Symbol: {}", static_cast<int>(update.venue),
+                  update.symbol.name);
+   }
 }
 
 void dex_callbacks::on_ata_verification_status(const std::array<uint8_t, 32> &token_id, const std::string &ata_address,
